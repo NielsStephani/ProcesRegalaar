@@ -18,12 +18,15 @@
 #include "sdkconfig.h"
 #include "freertos/portmacro.h"
 
-
 #define SPI_HOST    SPI2_HOST
 #define PIN_NUM_MISO 13
 #define PIN_NUM_MOSI 1
 #define PIN_NUM_CLK  12
 #define PIN_NUM_CS  10
+
+#define UART_POORT UART_NUM_1
+#define PIN_NUM_TX 17
+#define PIN_NUM_RX 18
 
 TaskHandle_t temp_handle;
 max31865_t sensor;
@@ -35,12 +38,6 @@ int heating_power = 100; //Placeholder for heating power value, should be set ba
 static int last_message[8] = {0};
 static int next_index = 0;
 
-/* ---- Recept van de website ----
- * Het scherm vraagt een recept met net/start. Daarna wacht de ketel tot iemand op
- * de website op "Recept doorsturen" klikt. Dan komt het recept binnen op
- * brouwer/<mac>/cmd/recept. Een recept dat binnenkomt terwijl het scherm niet
- * wacht, wordt meteen geweigerd (ack ok:false), zodat er nooit een oud recept
- * blijft hangen. */
 static volatile bool s_wacht_op_recept = false;   // true tussen net/start (verbonden) en het recept / net/stop
 static char s_recept_id[64] = "";                 // message_id van het recept dat nu bij het scherm ligt
 static char s_vorig_recept_id[64] = "";           // laatst verwerkte message_id (MQTT kan dubbel sturen)
@@ -79,7 +76,7 @@ static void verslag_publiceren(void)
 static volatile float s_doel = 0.0f;              // doeltemperatuur, 0 = verwarming uit
 static int s_pomp_gemeld = -1;                    // wat er laatst op actuator/pomp/state stond (-1 = nog niets)
 
-/* Neemt het wachtende start-id weg (leeg als er geen is). */
+/* Neemt het wachtende start-id weg (leeg als er geen is).*/
 static void start_id_nemen(char *id, size_t grootte)
 {
     taskENTER_CRITICAL(&s_start_slot);
@@ -454,7 +451,87 @@ static void bericht_verwerken(const scherm_uart_bericht_t *bericht)
         return;
     }
 
-    if (strcmp(bericht->onderwerp, "brouw/meld") == 0)
+    //"brouw/stuur"
+    if (strcmp(bericht->onderwerp, "brouw/stuur") == 0)
+    {
+        cJSON* doel = cJSON_GetObjectItemCaseSensitive(data, "doel");
+        cJSON* pomp = cJSON_GetObjectItemCaseSensitive(data, "pomp");
+
+        // Voorbeeld van veld uitlezen met een standaardwaarde als het ontbreekt.
+        float doeltemperatuur = cJSON_IsNumber(doel) ? (float)doel->valuedouble : 0.0f;
+        bool pomp_aan = cJSON_IsTrue(pomp);
+        printf("Doel: %.1f C, pomp gevraagd: %s\n",
+               doeltemperatuur, pomp_aan ? "aan" : "uit");
+        s_doel = doeltemperatuur;
+
+        // Pomp naar de website, alleen als hij verandert (retained topic)
+        if (s_pomp_gemeld != (int)pomp_aan && brouw_mqtt_is_verbonden() &&
+            brouw_mqtt_publiceer("actuator/pomp/state", pomp_aan ? "on" : "off") == ESP_OK)
+        {
+            s_pomp_gemeld = pomp_aan;
+        }
+
+        //Hier de doeltemperatuur en pomptoestand doorgeven aan de PID-regelaar en sturing pomp
+        //Ontbrekende kp/ki/kd moeten daar hun vorige waarde behouden
+    }
+    //"brouw/status"
+    else if (strcmp(bericht->onderwerp, "brouw/status") == 0)
+    {
+        // Alleen voor de website: doorsturen naar MQTT. Niets terugsturen naar het scherm.
+        if (brouw_mqtt_is_verbonden())
+        {
+            brouw_mqtt_publiceer("brouw/status", bericht->json);
+        }
+    }
+    //"net/start"
+    else if (strcmp(bericht->onderwerp, "net/start") == 0)
+    {
+        // Echt controleren: MQTT verbonden en de server online (brouwer/server/status).
+        if (!brouw_mqtt_is_verbonden())
+        {
+            scherm_uart_verstuur("net/status", "{\"status\":\"fout\",\"reden\":\"geen MQTT\"}");
+        }
+        else if (!brouw_mqtt_server_online())
+        {
+            scherm_uart_verstuur("net/status", "{\"status\":\"fout\",\"reden\":\"server offline\"}");
+        }
+        else
+        {
+            scherm_uart_verstuur("net/status", "{\"status\":\"verbonden\"}");
+            // Vanaf nu wachten op een recept van de website (recept_taak)
+            s_recept_id[0] = '\0';
+            s_wacht_op_recept = true;
+        }
+    }
+    //"net/stop"
+    else if (strcmp(bericht->onderwerp, "net/stop") == 0)
+    {
+        printf("Stop commando ontvangen: niet meer wachten op een recept.\n");
+        s_wacht_op_recept = false;
+    }
+    //"net/modus"
+    else if (strcmp(bericht->onderwerp, "net/modus") == 0)
+    {
+        const char *modus = cJSON_GetStringValue(
+            cJSON_GetObjectItemCaseSensitive(data, "modus")
+        );
+
+        esp_err_t fout = ESP_ERR_INVALID_ARG;
+
+        if (modus != NULL) {
+            if (strcmp(modus, "configuratie") == 0) {
+                fout = brouw_netwerk_vraag_setup();
+            } else if (strcmp(modus, "werking") == 0) {
+                fout = brouw_netwerk_vraag_werking();
+            }
+        }
+
+        if (fout != ESP_OK) {
+            ESP_LOGW("net_modus", "Modusaanvraag mislukt: %s",
+                 esp_err_to_name(fout));
+        }
+    }
+    else if (strcmp(bericht->onderwerp, "brouw/meld") == 0)
     {
         cJSON* nummer = cJSON_GetObjectItemCaseSensitive(data, "nr");
         if (cJSON_IsNumber(nummer) && nummer->valuedouble >= 1 &&
@@ -543,81 +620,7 @@ static void bericht_verwerken(const scherm_uart_bericht_t *bericht)
             }
         }
     }
-    else if (strcmp(bericht->onderwerp, "brouw/stuur") == 0)
-    {
-        cJSON* doel = cJSON_GetObjectItemCaseSensitive(data, "doel");
-        cJSON* pomp = cJSON_GetObjectItemCaseSensitive(data, "pomp");
-
-        // Voorbeeld van veld uitlezen met een standaardwaarde als het ontbreekt.
-        float doeltemperatuur = cJSON_IsNumber(doel) ? (float)doel->valuedouble : 0.0f;
-        bool pomp_aan = cJSON_IsTrue(pomp);
-        printf("Doel: %.1f C, pomp gevraagd: %s\n",
-               doeltemperatuur, pomp_aan ? "aan" : "uit");
-        s_doel = doeltemperatuur;
-
-        // Pomp naar de website, alleen als hij verandert (retained topic)
-        if (s_pomp_gemeld != (int)pomp_aan && brouw_mqtt_is_verbonden() &&
-            brouw_mqtt_publiceer("actuator/pomp/state", pomp_aan ? "on" : "off") == ESP_OK)
-        {
-            s_pomp_gemeld = pomp_aan;
-        }
-
-        //Hier de doeltemperatuur en pomptoestand doorgeven aan de PID-regelaar en sturing pomp
-        //Ontbrekende kp/ki/kd moeten daar hun vorige waarde behouden
-    }
-    else if (strcmp(bericht->onderwerp, "brouw/status") == 0)
-    {
-        // Alleen voor de website: doorsturen naar MQTT. Niets terugsturen naar het scherm.
-        if (brouw_mqtt_is_verbonden())
-        {
-            brouw_mqtt_publiceer("brouw/status", bericht->json);
-        }
-    }
-    else if (strcmp(bericht->onderwerp, "net/start") == 0)
-    {
-        // Echt controleren: MQTT verbonden en de server online (brouwer/server/status).
-        if (!brouw_mqtt_is_verbonden())
-        {
-            scherm_uart_verstuur("net/status", "{\"status\":\"fout\",\"reden\":\"geen MQTT\"}");
-        }
-        else if (!brouw_mqtt_server_online())
-        {
-            scherm_uart_verstuur("net/status", "{\"status\":\"fout\",\"reden\":\"server offline\"}");
-        }
-        else
-        {
-            scherm_uart_verstuur("net/status", "{\"status\":\"verbonden\"}");
-            // Vanaf nu wachten op een recept van de website (recept_taak)
-            s_recept_id[0] = '\0';
-            s_wacht_op_recept = true;
-        }
-    }
-    else if (strcmp(bericht->onderwerp, "net/stop") == 0)
-    {
-        printf("Stop commando ontvangen: niet meer wachten op een recept.\n");
-        s_wacht_op_recept = false;
-    }
-    else if (strcmp(bericht->onderwerp, "net/modus") == 0)
-    {
-        const char *modus = cJSON_GetStringValue(
-            cJSON_GetObjectItemCaseSensitive(data, "modus")
-        );
-
-        esp_err_t fout = ESP_ERR_INVALID_ARG;
-
-        if (modus != NULL) {
-            if (strcmp(modus, "configuratie") == 0) {
-                fout = brouw_netwerk_vraag_setup();
-            } else if (strcmp(modus, "werking") == 0) {
-                fout = brouw_netwerk_vraag_werking();
-            }
-        }
-
-        if (fout != ESP_OK) {
-            ESP_LOGW("net_modus", "Modusaanvraag mislukt: %s",
-                 esp_err_to_name(fout));
-        }
-    }
+    
     else if(strcmp(bericht->onderwerp, "") == 0)
     {
         //Hier kan code komen om een ander onderwerp te verwerken
@@ -684,7 +687,15 @@ void receive_task(void *parameters)
 
 void app_main(void)
 {
-    scherm_uart_init();
+    const scherm_uart_config_t scherm_config = {
+    .uart_poort = UART_POORT,
+    .pin_tx = PIN_NUM_TX,
+    .pin_rx = PIN_NUM_RX,
+    };
+
+    ESP_ERROR_CHECK(scherm_uart_init(&scherm_config));
+
+    scherm_uart_init(&scherm_config);
 
     xTaskCreate(temp_task, "Temperature task", 1024*8, NULL, 5, &temp_handle);
     xTaskCreate(receive_task, "Receive task", 1024*8, NULL, 5, NULL);

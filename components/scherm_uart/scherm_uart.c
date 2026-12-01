@@ -8,10 +8,8 @@
 #include "cJSON.h"
 #include "driver/uart.h"
 #include "freertos/task.h"
-#include "sdkconfig.h"
 
-#define UART_POORT UART_NUM_1
-
+static uart_port_t s_uart_poort;
 static bool gestart = false;
 static char ontvang_regel[SCHERM_UART_REGEL_MAX];
 static size_t aantal_tekens = 0;
@@ -49,8 +47,12 @@ static bool geldig_json_object(const char *tekst)
     return geldig;
 }
 
-esp_err_t scherm_uart_init(void)
+esp_err_t scherm_uart_init(const scherm_uart_config_t *config)
 {
+    if (config == NULL)
+    {
+    return ESP_ERR_INVALID_ARG;
+    }
     if (gestart)
     {
         return ESP_ERR_INVALID_STATE;
@@ -65,24 +67,26 @@ esp_err_t scherm_uart_init(void)
         .source_clk = UART_SCLK_DEFAULT,
     };
 
-    esp_err_t err = uart_driver_install(UART_POORT, 2048, 1024, 0, NULL, 0);
+    s_uart_poort = config->uart_poort;
+    esp_err_t err = uart_driver_install(s_uart_poort, 2048, 1024, 0, NULL, 0);
     if (err != ESP_OK)
     {
         return err;
     }
 
-    err = uart_param_config(UART_POORT, &instellingen);
+    err = uart_param_config(s_uart_poort, &instellingen);
     if (err == ESP_OK)
     {
-        err = uart_set_pin(UART_POORT,
-                           CONFIG_SCHERM_UART_TX_GPIO,
-                           CONFIG_SCHERM_UART_RX_GPIO,
-                           UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+        err = uart_set_pin(s_uart_poort,
+                   config->pin_tx,
+                   config->pin_rx,
+                   UART_PIN_NO_CHANGE,
+                   UART_PIN_NO_CHANGE);
     }
 
     if (err != ESP_OK)
     {
-        uart_driver_delete(UART_POORT);
+        uart_driver_delete(s_uart_poort);
         return err;
     }
 
@@ -122,7 +126,7 @@ esp_err_t scherm_uart_verstuur(const char *onderwerp, const char *json)
     }
 
     // De complete regel in EEN aanroep versturen, ook met meerdere zendende taken.
-    int verstuurd = uart_write_bytes(UART_POORT, regel, lengte);
+    int verstuurd = uart_write_bytes(s_uart_poort, regel, lengte);
     return verstuurd == lengte ? ESP_OK : ESP_FAIL;
 }
 
@@ -146,7 +150,7 @@ esp_err_t scherm_uart_ontvang(scherm_uart_bericht_t *bericht,
     while (1)
     {
         uint8_t teken;
-        int ontvangen = uart_read_bytes(UART_POORT, &teken, 1, resterend);
+        int ontvangen = uart_read_bytes(s_uart_poort, &teken, 1, resterend);
         if (ontvangen < 0)
         {
             return ESP_FAIL;
