@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <stdlib.h>
+#include <float.h>
 
 #include "cJSON.h"
 #include "freertos/FreeRTOS.h"
@@ -17,6 +18,9 @@
 #include "recept.h"
 #include "sdkconfig.h"
 #include "freertos/portmacro.h"
+#include "brouw_verwarming.h"
+
+#define PIN_VERWARMING 4
 
 #define SPI_HOST    SPI2_HOST
 #define PIN_NUM_MISO 13
@@ -32,8 +36,6 @@ TaskHandle_t temp_handle;
 max31865_t sensor;
 
 const char* webserverPassword = "admin123";
-
-int heating_power = 100; //Placeholder for heating power value, should be set based on your PID logic
 
 static int last_message[8] = {0};
 static int next_index = 0;
@@ -59,6 +61,12 @@ static portMUX_TYPE s_start_slot = portMUX_INITIALIZER_UNLOCKED;
 static char s_verslag[SCHERM_UART_REGEL_MAX] = "";   // leeg = niets te versturen
 static TickType_t s_verslag_poging = 0;
 
+// Laatste wensen van het scherm (uit brouw/stuur)
+static float s_kp = 0.0f;
+static float s_ki = 0.0f;
+static float s_kd = 0.0f;   
+static int s_pomp_gemeld = -1;      
+
 static void verslag_publiceren(void)
 {
     if (s_verslag[0] == '\0' || !brouw_mqtt_is_verbonden())
@@ -71,10 +79,6 @@ static void verslag_publiceren(void)
         s_verslag[0] = '\0';
     }
 }
-
-// Laatste wensen van het scherm (uit brouw/stuur)
-static volatile float s_doel = 0.0f;              // doeltemperatuur, 0 = verwarming uit
-static int s_pomp_gemeld = -1;                    // wat er laatst op actuator/pomp/state stond (-1 = nog niets)
 
 /* Neemt het wachtende start-id weg (leeg als er geen is).*/
 static void start_id_nemen(char *id, size_t grootte)
@@ -272,58 +276,66 @@ esp_err_t spi_init(void)
     return ESP_OK;
 }
 
-
 void temp_task(void *parameters)
 {
-    esp_err_t err;
-    err = spi_init();
-    if (err != ESP_OK)
-    {
-        printf("Failed to initialize SPI: %s\n", esp_err_to_name(err));
+    (void)parameters;
+    const esp_err_t init = spi_init();
+    if (init != ESP_OK) {
+        brouw_verwarming_temperatuur(NAN, false);
+        ESP_LOGE("temperatuur", "Initialisatie MAX31865: %s", esp_err_to_name(init));
         vTaskDelete(NULL);
+        return;
     }
 
-    while (1)
-    {
-        float temperature_c = 0.00f;
-        esp_err_t meting = max31865_read_temperature(&sensor, &temperature_c);
-        bool ok = (meting == ESP_OK && isfinite(temperature_c));
+    TickType_t vorige = xTaskGetTickCount();
+    for (;;) {
+        float temperatuur_c = NAN;
+        const esp_err_t meting = max31865_read_temperature(&sensor, &temperatuur_c);
+        brouw_verwarming_temperatuur(temperatuur_c, meting == ESP_OK);
+        // Geen UART/MQTT in de meettaak: de PID krijgt elke 200 ms een nieuwe meting.
+        xTaskDelayUntil(&vorige, pdMS_TO_TICKS(200));
+    }
+}
 
-        // 1. Naar het scherm (zoals voorheen)
+static void ketel_temp_taak(void *parameters)
+{
+    (void)parameters;
+    for (;;) {
+        brouw_verwarming_status_t status;
+        if (brouw_verwarming_lees(&status) != ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+
+        // Eén momentopname voor scherm en MQTT. vermogen is altijd 0..100.
         char json[100];
-        if (ok)
-        {
-            snprintf(json, sizeof(json), "{\"temp\":%.2f,\"ok\":true,\"vermogen\":%d}",
-                     temperature_c, heating_power);
-            printf("Temperatuur: %.2f °C\n", temperature_c);
-        }
-        else
-        {
-            snprintf(json, sizeof(json), "{\"temp\":null,\"ok\":false,\"vermogen\":%d}", heating_power);
-            printf("Uitlezen mislukt: %s\n", esp_err_to_name(meting));
+        if (status.sensor_ok) {
+            snprintf(json, sizeof(json), "{\"temp\":%.1f,\"ok\":true,\"vermogen\":%u}",
+                     (double)status.temperatuur_c, (unsigned)status.vermogen);
+        } else {
+            snprintf(json, sizeof(json), "{\"temp\":null,\"ok\":false,\"vermogen\":0}");
         }
 
-        err = scherm_uart_verstuur("ketel/temp", json);
-        if (err != ESP_OK)
-        {
-            printf("Temperatuur versturen mislukt: %s\n", esp_err_to_name(err));
+        const esp_err_t uart = scherm_uart_verstuur("ketel/temp", json);
+        if (uart != ESP_OK) {
+            ESP_LOGW("temperatuur", "UART versturen: %s", esp_err_to_name(uart));
         }
 
-        // 2. Naar MQTT (nieuw), alleen als MQTT verbonden is
-        if (brouw_mqtt_is_verbonden())
-        {
+        // Bestaand MQTT-contract: losse tekstwaarden, MAC-voorvoegsel automatisch.
+        if (brouw_mqtt_is_verbonden()) {
             char tekst[16];
-
-            if (ok)
-            {
-                snprintf(tekst, sizeof(tekst), "%.2f", temperature_c);
+            if (status.sensor_ok) {
+                snprintf(tekst, sizeof(tekst), "%.1f", (double)status.temperatuur_c);
                 brouw_mqtt_publiceer("sensor/temperatuur", tekst);
             }
-
-            snprintf(tekst, sizeof(tekst), "%d", heating_power);
+            snprintf(tekst, sizeof(tekst), "%u", (unsigned)status.vermogen);
             brouw_mqtt_publiceer("actuator/verwarming/state", tekst);
         }
 
+        // Bij overtemperatuur is de sensor nog geldig, maar blijft vermogen nul.
+        if (status.overtemperatuur) {
+            ESP_LOGE("verwarming", "Overtemperatuur vergrendeld; eerst afkoelen en bewust resetten.");
+        }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
@@ -442,6 +454,45 @@ static void opdracht_taak(void *arg)
     }
 }
 
+static bool pid_getal_lezen(const cJSON *data, const char *naam, float *waarde)
+{
+    const cJSON *veld = cJSON_GetObjectItemCaseSensitive(data, naam);
+    if (veld == NULL) {
+        return true;
+    }
+    if (!cJSON_IsNumber(veld) || !isfinite(veld->valuedouble) ||
+        veld->valuedouble < 0.0 || veld->valuedouble > FLT_MAX) {
+        return false;
+    }
+    *waarde = (float)veld->valuedouble;
+    return true;
+}
+
+static void verwarming_stuur_verwerken(const cJSON *data)
+{
+    float doel = 0.0f;  // Ontbrekende doelwaarde = uit, volgens UART-afspraak.
+    float kp = s_kp;
+    float ki = s_ki;
+    float kd = s_kd;
+    const bool geldig = cJSON_IsObject(data) &&
+        pid_getal_lezen(data, "doel", &doel) &&
+        pid_getal_lezen(data, "kp", &kp) &&
+        pid_getal_lezen(data, "ki", &ki) &&
+        pid_getal_lezen(data, "kd", &kd);
+
+    const esp_err_t fout = geldig
+        ? brouw_verwarming_stuur(doel, kp, ki, kd)
+        : ESP_ERR_INVALID_ARG;
+    if (fout == ESP_OK) {
+        s_kp = kp;
+        s_ki = ki;
+        s_kd = kd;
+    } else {
+        brouw_verwarming_stop();
+        ESP_LOGW("verwarming", "Stuurbericht geweigerd: %s", esp_err_to_name(fout));
+    }
+}
+
 static void bericht_verwerken(const scherm_uart_bericht_t *bericht)
 {
     const char* einde = NULL;
@@ -454,15 +505,9 @@ static void bericht_verwerken(const scherm_uart_bericht_t *bericht)
     //"brouw/stuur"
     if (strcmp(bericht->onderwerp, "brouw/stuur") == 0)
     {
-        cJSON* doel = cJSON_GetObjectItemCaseSensitive(data, "doel");
+        verwarming_stuur_verwerken(data);
         cJSON* pomp = cJSON_GetObjectItemCaseSensitive(data, "pomp");
-
-        // Voorbeeld van veld uitlezen met een standaardwaarde als het ontbreekt.
-        float doeltemperatuur = cJSON_IsNumber(doel) ? (float)doel->valuedouble : 0.0f;
         bool pomp_aan = cJSON_IsTrue(pomp);
-        printf("Doel: %.1f C, pomp gevraagd: %s\n",
-               doeltemperatuur, pomp_aan ? "aan" : "uit");
-        s_doel = doeltemperatuur;
 
         // Pomp naar de website, alleen als hij verandert (retained topic)
         if (s_pomp_gemeld != (int)pomp_aan && brouw_mqtt_is_verbonden() &&
@@ -471,8 +516,7 @@ static void bericht_verwerken(const scherm_uart_bericht_t *bericht)
             s_pomp_gemeld = pomp_aan;
         }
 
-        //Hier de doeltemperatuur en pomptoestand doorgeven aan de PID-regelaar en sturing pomp
-        //Ontbrekende kp/ki/kd moeten daar hun vorige waarde behouden
+        // Hier blijft de fysieke pomp- en zoemersturing van de toepassing komen.
     }
     //"brouw/status"
     else if (strcmp(bericht->onderwerp, "brouw/status") == 0)
@@ -657,7 +701,7 @@ void receive_task(void *parameters)
             memset(last_message, 0, sizeof(last_message));
             next_index = 0;
             timeout_reported = true;
-            //Hier komt de code om verwarming, pomp en zoemer uit te zetten bij onderbreking van verbinding
+            brouw_verwarming_stop();
         }
 
         // Brouwverslag dat nog niet op MQTT kon: opnieuw proberen
@@ -687,6 +731,16 @@ void receive_task(void *parameters)
 
 void app_main(void)
 {
+    const brouw_verwarming_config_t verwarming_config = {
+        .gpio = PIN_VERWARMING,
+        .actief_hoog = true,
+        .venster_ms = 2000,
+        .stuur_timeout_ms = 2000,
+        .sensor_timeout_ms = 1000,
+        .max_temp_c = 110.0f,
+    };
+    ESP_ERROR_CHECK(brouw_verwarming_init(&verwarming_config));
+
     const scherm_uart_config_t scherm_config = {
     .uart_poort = UART_POORT,
     .pin_tx = PIN_NUM_TX,
@@ -695,10 +749,13 @@ void app_main(void)
 
     ESP_ERROR_CHECK(scherm_uart_init(&scherm_config));
 
-    scherm_uart_init(&scherm_config);
-
-    xTaskCreate(temp_task, "Temperature task", 1024*8, NULL, 5, &temp_handle);
-    xTaskCreate(receive_task, "Receive task", 1024*8, NULL, 5, NULL);
+    if (xTaskCreate(temp_task, "Temperature task", 1024*8, NULL, 5, &temp_handle) != pdPASS ||
+        xTaskCreate(ketel_temp_taak, "ketel_temp", 1024*8, NULL, 5, NULL) != pdPASS ||
+        xTaskCreate(receive_task, "Receive task", 1024*8, NULL, 5, NULL) != pdPASS) {
+        brouw_verwarming_stop();
+        ESP_LOGE("main", "Kan meet-, telemetrie- of ontvangsttaak niet starten");
+        return;
+    }
 
     const esp_err_t fout = brouw_netwerk_start(webserverPassword, false);
     if (fout != ESP_OK) 
