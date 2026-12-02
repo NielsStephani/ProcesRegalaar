@@ -21,6 +21,8 @@
 #include "brouw_verwarming.h"
 
 #define PIN_VERWARMING 4
+#define PIN_POMP 5
+#define PIN_ZOEMER 7
 
 #define SPI_HOST    SPI2_HOST
 #define PIN_NUM_MISO 13
@@ -70,7 +72,6 @@ static TickType_t s_verslag_poging = 0;
 static float s_kp = 0.0f;
 static float s_ki = 0.0f;
 static float s_kd = 0.0f;   
-static int s_pomp_gemeld = -1;      
 
 static void verslag_publiceren(void)
 {
@@ -336,10 +337,11 @@ static void ketel_temp_taak(void *parameters)
             char tekst[16];
             if (status.sensor_ok) {
                 snprintf(tekst, sizeof(tekst), "%.1f", (double)status.temperatuur_c);
-                brouw_mqtt_publiceer("sensor/temperatuur", tekst);
+                brouw_mqtt_publiceer("sensor/temperatuur", tekst); //Publiceren van de temperatuur
             }
             snprintf(tekst, sizeof(tekst), "%u", (unsigned)status.vermogen);
-            brouw_mqtt_publiceer("actuator/verwarming/state", tekst);
+            brouw_mqtt_publiceer("actuator/verwarming/state", tekst); //Publiceren van de verwarmingsstatus
+            brouw_mqtt_publiceer("actuator/pomp/state", status.pomp_aan ? "on" : "off"); //Publiceren van de pompstatus
         }
 
         // Bij overtemperatuur is de sensor nog geldig, maar blijft vermogen nul.
@@ -521,21 +523,22 @@ static void bericht_verwerken(const scherm_uart_bericht_t *bericht)
         return;
     }
 
-    //"brouw/stuur"
+    //"brouw/stuur"alt
     if (strcmp(bericht->onderwerp, "brouw/stuur") == 0)
     {
         verwarming_stuur_verwerken(data);
-        cJSON* pomp = cJSON_GetObjectItemCaseSensitive(data, "pomp");
-        bool pomp_aan = cJSON_IsTrue(pomp);
 
-        // Pomp naar de website, alleen als hij verandert (retained topic)
-        if (s_pomp_gemeld != (int)pomp_aan && brouw_mqtt_is_verbonden() &&
-            brouw_mqtt_publiceer("actuator/pomp/state", pomp_aan ? "on" : "off") == ESP_OK)
-        {
-            s_pomp_gemeld = pomp_aan;
+        // Ontbrekend of niet-boolean veld: pomp uit.
+        const bool pomp_aan = cJSON_IsTrue(
+            cJSON_GetObjectItemCaseSensitive(data, "pomp")
+        );
+
+        const esp_err_t fout = brouw_pomp_stuur(pomp_aan);
+
+        if (fout != ESP_OK) {
+            ESP_LOGW("pomp", "Pompaansturing mislukt: %s",
+                 esp_err_to_name(fout));
         }
-
-        // Hier blijft de fysieke pomp- en zoemersturing van de toepassing komen.
     }
     //"brouw/status"
     else if (strcmp(bericht->onderwerp, "brouw/status") == 0)
@@ -741,6 +744,7 @@ void receive_task(void *parameters)
             next_index = 0;
             timeout_reported = true;
             brouw_verwarming_stop();
+            (void)brouw_pomp_stuur(false);
         }
 
         // Brouwverslag dat nog niet op MQTT kon: opnieuw proberen
@@ -772,6 +776,8 @@ void app_main(void)
 {
     const brouw_verwarming_config_t verwarming_config = {
         .gpio = PIN_VERWARMING,
+        .pomp_gpio = PIN_POMP,
+        .pomp_actief_hoog = true,
         .actief_hoog = true,
         .venster_ms = 2000,
         .stuur_timeout_ms = 2000,

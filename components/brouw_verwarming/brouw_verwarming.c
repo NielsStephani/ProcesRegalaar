@@ -39,6 +39,8 @@ static bool s_pid_heeft_vorige;
 static double s_integraal;
 static double s_vorige_temp;
 static double s_afgeleide;
+static bool s_pomp_aan;
+static int64_t s_pomp_tijd;
 
 static double begrens(double waarde, double minimum, double maximum)
 {
@@ -62,6 +64,16 @@ static void schakel(bool aan)
     if (aan != s_uitgang_aan) {
         gpio_set_level(s_config.gpio, aan == s_config.actief_hoog);
         s_uitgang_aan = aan;
+    }
+}
+
+static void pomp_schakelen(bool aan)
+{
+    if (aan != s_pomp_aan) {
+        gpio_set_level(s_config.pomp_gpio,
+                       aan == s_config.pomp_actief_hoog);
+
+        s_pomp_aan = aan;
     }
 }
 
@@ -132,17 +144,23 @@ static void pid_berekenen(void)
 // Aanroepen met de mutex vast. Alleen korte berekeningen en GPIO.
 static void regeling_bijwerken(int64_t nu)
 {
-    if (!stuur_geldig(nu)) {
+    if (s_pomp_aan && nu - s_pomp_tijd >= (int64_t)s_config.stuur_timeout_ms * 1000) 
+    {
+        pomp_schakelen(false);
+    }
+    if (!stuur_geldig(nu)) 
+    {
         // Er is een nieuwe stuur() nodig; een losse meting kan niet herstarten.
         stop_intern();
         return;
     }
-    if (s_doel == 0.0f || !sensor_geldig(nu) || s_overtemperatuur) {
+    if (s_doel == 0.0f || !sensor_geldig(nu) || s_overtemperatuur) 
+    {
         uitgang_uit();
         return;
     }
-
-    if (!s_pid_heeft_vorige || s_meet_nummer != s_pid_meet_nummer) {
+    if (!s_pid_heeft_vorige || s_meet_nummer != s_pid_meet_nummer) 
+    {
         pid_berekenen();
     }
     if (!s_venster_actief) {
@@ -178,11 +196,18 @@ esp_err_t brouw_verwarming_init(const brouw_verwarming_config_t *config)
     if (s_gestart) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (config == NULL || !GPIO_IS_VALID_OUTPUT_GPIO(config->gpio) ||
-        config->venster_ms < 1000 || config->venster_ms > 10000 ||
-        config->stuur_timeout_ms == 0 || config->sensor_timeout_ms == 0 ||
-        !isfinite(config->max_temp_c) || config->max_temp_c < 105.0f ||
+    if (config == NULL ||
+        !GPIO_IS_VALID_OUTPUT_GPIO(config->gpio) ||
+        !GPIO_IS_VALID_OUTPUT_GPIO(config->pomp_gpio) ||
+        config->pomp_gpio == config->gpio ||
+        config->venster_ms < 1000 ||
+        config->venster_ms > 10000 ||
+        config->stuur_timeout_ms == 0 ||
+        config->sensor_timeout_ms == 0 ||
+        !isfinite(config->max_temp_c) ||
+        config->max_temp_c < 105.0f ||
         config->max_temp_c > 120.0f) {
+
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -192,8 +217,15 @@ esp_err_t brouw_verwarming_init(const brouw_verwarming_config_t *config)
     if (fout != ESP_OK) {
         return fout;
     }
+    fout = gpio_set_level(config->pomp_gpio, !config->pomp_actief_hoog);
+    
+    if (fout != ESP_OK) 
+    {
+        return fout;
+    }
+
     const gpio_config_t gpio = {
-        .pin_bit_mask = 1ULL << config->gpio,
+        .pin_bit_mask = (1ULL << config->gpio) | (1ULL << config->pomp_gpio),
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -308,6 +340,7 @@ esp_err_t brouw_verwarming_lees(brouw_verwarming_status_t *status)
         .overtemperatuur = s_overtemperatuur,
         .uitgang_aan = s_uitgang_aan,
         .vermogen = s_vermogen,
+        .pomp_aan = s_pomp_aan,
     };
     xSemaphoreGive(s_mutex);
     return ESP_OK;
@@ -330,4 +363,19 @@ esp_err_t brouw_verwarming_reset_fout(void)
     }
     xSemaphoreGive(s_mutex);
     return fout;
+}
+
+esp_err_t brouw_pomp_stuur(bool aan)
+{
+    if (!s_gestart) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+
+    s_pomp_tijd = esp_timer_get_time();
+    pomp_schakelen(aan);
+
+    xSemaphoreGive(s_mutex);
+    return ESP_OK;
 }
