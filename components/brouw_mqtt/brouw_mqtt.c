@@ -45,6 +45,10 @@ typedef enum {
     TOPIC_STATUS,
     TOPIC_RECEPT,
     TOPIC_START,
+    TOPIC_NEXT,
+    TOPIC_PAUSE,
+    TOPIC_RESUME,
+    TOPIC_STOP,
     TOPIC_TEMPERATUUR,
     TOPIC_POMP,
     TOPIC_VERWARMING,
@@ -65,6 +69,11 @@ static const struct {
     [TOPIC_STATUS]      = { "status",                      1, true  },
     [TOPIC_RECEPT]      = { "cmd/recept",                  RECEPT_QOS, false },
     [TOPIC_START]       = { "cmd/start",                   1, false },
+    /* Stappen van de website: het scherm doet wat zijn knop op dat moment doet */
+    [TOPIC_NEXT]        = { "cmd/next",                    1, false },
+    [TOPIC_PAUSE]       = { "cmd/pause",                   1, false },
+    [TOPIC_RESUME]      = { "cmd/resume",                  1, false },
+    [TOPIC_STOP]        = { "cmd/stop",                    1, false },
     [TOPIC_TEMPERATUUR] = { "sensor/temperatuur",          0, false },
     [TOPIC_POMP]        = { "actuator/pomp/state",         1, true  },
     [TOPIC_VERWARMING]  = { "actuator/verwarming/state",   1, true  },
@@ -149,7 +158,9 @@ static char *maak_info_json(const char *ketelnaam)
     cJSON *verwarming = voeg_benoemd_item_toe(actuatoren, "verwarming");
     if (temperatuur == NULL || pomp == NULL || verwarming == NULL ||
         cJSON_AddStringToObject(temperatuur, "unit", "°C") == NULL ||
-        !voeg_waarde_toe(opdrachten, "recept") || !voeg_waarde_toe(opdrachten, "start")) {
+        !voeg_waarde_toe(opdrachten, "recept") || !voeg_waarde_toe(opdrachten, "start") ||
+        !voeg_waarde_toe(opdrachten, "next") || !voeg_waarde_toe(opdrachten, "pause") ||
+        !voeg_waarde_toe(opdrachten, "resume") || !voeg_waarde_toe(opdrachten, "stop")) {
         goto klaar;
     }
 
@@ -234,7 +245,7 @@ static void verzamel_recept(esp_mqtt_event_handle_t event)
     }
 }
 
-/* cmd/start: klein bericht {"message_id":"...","data":{}}. Zonder message_id
+/* cmd/start, cmd/next, ...: klein bericht {"message_id":"...","data":{}}. Zonder message_id
  * maken we er zelf een, zodat er toch een ack terug kan. */
 static void opdracht_ontvangen(esp_mqtt_event_handle_t event, const char *naam)
 {
@@ -290,6 +301,9 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                                              TOPICS[TOPIC_START].qos);
             esp_mqtt_client_subscribe_single(event->client, START_TOPIC_SERVER,
                                              TOPICS[TOPIC_START].qos);
+            for (topic_t t = TOPIC_NEXT; t <= TOPIC_STOP; ++t) {
+                esp_mqtt_client_subscribe_single(event->client, s_topic[t], TOPICS[t].qos);
+            }
             s_sub_id = esp_mqtt_client_subscribe_single(event->client, s_topic[TOPIC_RECEPT],
                                                        TOPICS[TOPIC_RECEPT].qos);
             if (s_sub_id <= 0) {
@@ -345,6 +359,20 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                 opdracht_ontvangen(event, "start");
             }
             break;
+        }
+        {
+            topic_t stap = TOPIC_AANTAL;
+            for (topic_t t = TOPIC_NEXT; t <= TOPIC_STOP && event->topic != NULL; ++t) {
+                if (topic_is(event, s_topic[t])) {
+                    stap = t;
+                }
+            }
+            if (stap != TOPIC_AANTAL) {
+                if (!stopt && (xEventGroupGetBits(s_events) & MQTT_GEREED) != 0) {
+                    opdracht_ontvangen(event, TOPICS[stap].pad + strlen("cmd/"));   /* "next", "pause", ... */
+                }
+                break;
+            }
         }
         if (!stopt && (xEventGroupGetBits(s_events) & MQTT_GEREED) != 0) {
             verzamel_recept(event);

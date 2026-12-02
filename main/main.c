@@ -44,11 +44,16 @@ static volatile bool s_wacht_op_recept = false;   // true tussen net/start (verb
 static char s_recept_id[64] = "";                 // message_id van het recept dat nu bij het scherm ligt
 static char s_vorig_recept_id[64] = "";           // laatst verwerkte message_id (MQTT kan dubbel sturen)
 
-/* ---- Brouwsessie starten vanaf de website ----
+/* ---- Opdrachten van de website ----
  * cmd/start komt binnen -> brouw/start naar het scherm -> het scherm antwoordt
- * met de melding "start" of "start_fout" -> ack naar de website. */
+ * met de melding "start" of "start_fout" -> ack naar de website.
+ * cmd/next, cmd/pause, cmd/resume, cmd/stop -> brouw/opdracht {"opdracht":"next"}
+ * naar het scherm -> het scherm doet wat zijn knop nu doet en antwoordt met de
+ * melding {"naam":"opdracht","opdracht":"next","ok":true} (of "ok":false + "reden")
+ * -> ack naar de website. Er wacht hoogstens een opdracht tegelijk op het scherm. */
 #define START_ANTWOORD_MS 5000
-static char s_start_id[64] = "";                  // message_id van cmd/start dat op het scherm wacht
+static char s_start_id[64] = "";                  // message_id van de opdracht die op het scherm wacht
+static char s_start_naam[16] = "";                // welke opdracht dat is: "start", "next", ...
 static TickType_t s_start_tijd = 0;
 static portMUX_TYPE s_start_slot = portMUX_INITIALIZER_UNLOCKED;
 
@@ -80,12 +85,17 @@ static void verslag_publiceren(void)
     }
 }
 
-/* Neemt het wachtende start-id weg (leeg als er geen is).*/
-static void start_id_nemen(char *id, size_t grootte)
+/* Neemt het id van de wachtende opdracht weg als het die opdracht is
+ * (anders, of als er geen wacht: id blijft leeg). */
+static void start_id_nemen(const char *naam, char *id, size_t grootte)
 {
+    id[0] = '\0';
     taskENTER_CRITICAL(&s_start_slot);
-    strlcpy(id, s_start_id, grootte);
-    s_start_id[0] = '\0';
+    if (s_start_id[0] != '\0' && strcmp(s_start_naam, naam) == 0) {
+        strlcpy(id, s_start_id, grootte);
+        s_start_id[0] = '\0';
+        s_start_naam[0] = '\0';
+    }
     taskEXIT_CRITICAL(&s_start_slot);
 }
 
@@ -393,8 +403,9 @@ static void recept_taak(void *arg)
     }
 }
 
-/* Haalt opdrachten (cmd/start) uit de wachtrij van brouw_mqtt en geeft ze door
- * aan het scherm. Antwoordt het scherm niet op tijd, dan een negatieve ack. */
+/* Haalt opdrachten (cmd/start, cmd/next, ...) uit de wachtrij van brouw_mqtt en
+ * geeft ze door aan het scherm. Antwoordt het scherm niet op tijd, dan een
+ * negatieve ack. */
 static void opdracht_taak(void *arg)
 {
     (void)arg;
@@ -402,12 +413,11 @@ static void opdracht_taak(void *arg)
 
     for (;;) {
         brouw_mqtt_opdracht_t opdracht;
-        if (brouw_mqtt_ontvang_opdracht(&opdracht, pdMS_TO_TICKS(200)) == ESP_OK &&
-            strcmp(opdracht.naam, "start") == 0) {
+        if (brouw_mqtt_ontvang_opdracht(&opdracht, pdMS_TO_TICKS(200)) == ESP_OK) {
 
             if (strcmp(opdracht.message_id, vorig_id) == 0) {
                 // MQTT QoS 1 kan hetzelfde bericht twee keer leveren
-                ESP_LOGI("start", "Startopdracht %s al verwerkt, genegeerd.", opdracht.message_id);
+                ESP_LOGI("start", "Opdracht %s al verwerkt, genegeerd.", opdracht.message_id);
             } else {
                 strlcpy(vorig_id, opdracht.message_id, sizeof(vorig_id));
 
@@ -416,20 +426,28 @@ static void opdracht_taak(void *arg)
                 bezig = s_start_id[0] != '\0';
                 if (!bezig) {
                     strlcpy(s_start_id, opdracht.message_id, sizeof(s_start_id));
+                    strlcpy(s_start_naam, opdracht.naam, sizeof(s_start_naam));
                     s_start_tijd = xTaskGetTickCount();
                 }
                 taskEXIT_CRITICAL(&s_start_slot);
 
                 if (bezig) {
-                    brouw_mqtt_ack(opdracht.message_id, false, "er wacht al een startopdracht op het scherm");
+                    brouw_mqtt_ack(opdracht.message_id, false, "er wacht al een opdracht op het scherm");
                 } else {
-                    ESP_LOGI("start", "Startopdracht %s naar het scherm.", opdracht.message_id);
-                    const esp_err_t fout = scherm_uart_verstuur("brouw/start", "{}");
+                    ESP_LOGI("start", "Opdracht %s (%s) naar het scherm.", opdracht.naam, opdracht.message_id);
+                    esp_err_t fout;
+                    if (strcmp(opdracht.naam, "start") == 0) {
+                        fout = scherm_uart_verstuur("brouw/start", "{}");
+                    } else {
+                        char json[48];
+                        snprintf(json, sizeof(json), "{\"opdracht\":\"%s\"}", opdracht.naam);
+                        fout = scherm_uart_verstuur("brouw/opdracht", json);
+                    }
                     if (fout != ESP_OK) {
                         // Niet verstuurd: meteen een negatieve ack, niet 5 s wachten
-                        ESP_LOGW("start", "brouw/start versturen mislukt: %s", esp_err_to_name(fout));
+                        ESP_LOGW("start", "Opdracht %s versturen mislukt: %s", opdracht.naam, esp_err_to_name(fout));
                         char id[64];
-                        start_id_nemen(id, sizeof(id));
+                        start_id_nemen(opdracht.naam, id, sizeof(id));
                         if (id[0] != '\0') {
                             brouw_mqtt_ack(id, false, "kan het scherm niet bereiken");
                         }
@@ -445,10 +463,11 @@ static void opdracht_taak(void *arg)
             xTaskGetTickCount() - s_start_tijd > pdMS_TO_TICKS(START_ANTWOORD_MS)) {
             strlcpy(id, s_start_id, sizeof(id));
             s_start_id[0] = '\0';
+            s_start_naam[0] = '\0';
         }
         taskEXIT_CRITICAL(&s_start_slot);
         if (id[0] != '\0') {
-            ESP_LOGW("start", "Scherm antwoordt niet op startopdracht %s.", id);
+            ESP_LOGW("start", "Scherm antwoordt niet op opdracht %s.", id);
             brouw_mqtt_ack(id, false, "scherm antwoordt niet");
         }
     }
@@ -596,15 +615,17 @@ static void bericht_verwerken(const scherm_uart_bericht_t *bericht)
             if (message_is_new(nr))
             {
                 printf("Nieuwe melding: %s\n", bericht->json);
-                // Doorgeven aan de website
-                if (brouw_mqtt_is_verbonden())
+                const char *naam = cJSON_GetStringValue(
+                    cJSON_GetObjectItemCaseSensitive(data, "naam"));
+
+                // Doorgeven aan de website (het antwoord op een opdracht wordt een ack, zie onder)
+                if (brouw_mqtt_is_verbonden() &&
+                    (naam == NULL || strcmp(naam, "opdracht") != 0))
                 {
                     brouw_mqtt_publiceer("brouw/melding", bericht->json);
                 }
 
                 // Antwoord van het scherm op het recept: doorgeven aan de website
-                const char *naam = cJSON_GetStringValue(
-                    cJSON_GetObjectItemCaseSensitive(data, "naam"));
                 if (naam != NULL && s_recept_id[0] != '\0' &&
                     (strcmp(naam, "recept_ok") == 0 || strcmp(naam, "recept_fout") == 0))
                 {
@@ -622,7 +643,7 @@ static void bericht_verwerken(const scherm_uart_bericht_t *bericht)
                     (strcmp(naam, "start") == 0 || strcmp(naam, "start_fout") == 0))
                 {
                     char id[64];
-                    start_id_nemen(id, sizeof(id));
+                    start_id_nemen("start", id, sizeof(id));
                     if (id[0] != '\0')
                     {
                         const bool ok = strcmp(naam, "start") == 0;
@@ -631,6 +652,24 @@ static void bericht_verwerken(const scherm_uart_bericht_t *bericht)
                         brouw_mqtt_ack(id, ok,
                                        ok ? NULL : (reden != NULL && reden[0] != '\0'
                                                     ? reden : "scherm kan niet starten"));
+                    }
+                }
+
+                // Antwoord van het scherm op cmd/next, cmd/pause, cmd/resume of cmd/stop
+                if (naam != NULL && strcmp(naam, "opdracht") == 0)
+                {
+                    const char *welke = cJSON_GetStringValue(
+                        cJSON_GetObjectItemCaseSensitive(data, "opdracht"));
+                    char id[64];
+                    start_id_nemen(welke != NULL ? welke : "", id, sizeof(id));
+                    if (id[0] != '\0')
+                    {
+                        const bool ok = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(data, "ok"));
+                        const char *reden = cJSON_GetStringValue(
+                            cJSON_GetObjectItemCaseSensitive(data, "reden"));
+                        brouw_mqtt_ack(id, ok,
+                                       ok ? NULL : (reden != NULL && reden[0] != '\0'
+                                                    ? reden : "scherm kan het niet uitvoeren"));
                     }
                 }
             }
