@@ -19,10 +19,11 @@
 #include "sdkconfig.h"
 #include "freertos/portmacro.h"
 #include "brouw_verwarming.h"
+#include "brouw_zoemer.h"
 
 #define PIN_VERWARMING 4
 #define PIN_POMP 5
-#define PIN_ZOEMER 7
+#define PIN_ZOEMER 7   // actieve zoemer: hoog = geluid
 
 #define SPI_HOST    SPI2_HOST
 #define PIN_NUM_MISO 13
@@ -72,6 +73,14 @@ static TickType_t s_verslag_poging = 0;
 static float s_kp = 0.0f;
 static float s_ki = 0.0f;
 static float s_kd = 0.0f;   
+
+/* ketel/herstart ("Opnieuw proberen" na een sensorfout): temp_task start de
+ * MAX31865 opnieuw op en wist daarna de vergrendeling van de verwarming. */
+static volatile bool s_herstart_gevraagd = false;
+#define SENSOR_HERPROBEER_MS 5000   // mislukte initialisatie: zo vaak opnieuw proberen
+
+/* net/vraag: het scherm wil meteen net/toestand (bv. net opgestart) */
+static volatile bool s_toestand_gevraagd = false;
 
 static void verslag_publiceren(void)
 {
@@ -157,6 +166,11 @@ static void net_toestand_taak(void *arg)
     for (;;) {
         const uint32_t nummer =
             brouw_netwerk_configuratienummer();
+
+        if (s_toestand_gevraagd) {
+            s_toestand_gevraagd = false;
+            forceer = true;
+        }
 
         // Nieuwe configuratie: wacht eerst op het resultaat.
         if (nummer != afgehandeld) {
@@ -290,19 +304,46 @@ esp_err_t spi_init(void)
 void temp_task(void *parameters)
 {
     (void)parameters;
-    const esp_err_t init = spi_init();
+    esp_err_t init = spi_init();
     if (init != ESP_OK) {
-        brouw_verwarming_temperatuur(NAN, false);
         ESP_LOGE("temperatuur", "Initialisatie MAX31865: %s", esp_err_to_name(init));
-        vTaskDelete(NULL);
-        return;
     }
+    bool reset_na_meting = false;           // na een herstart: vergrendeling wissen na de eerste goede meting
+    TickType_t laatste_poging = xTaskGetTickCount();
 
     TickType_t vorige = xTaskGetTickCount();
     for (;;) {
+        if (s_herstart_gevraagd) {
+            // "Opnieuw proberen" op het scherm: sensor helemaal opnieuw opstarten
+            s_herstart_gevraagd = false;
+            if (init == ESP_OK) {
+                (void)max31865_deinit(&sensor);
+            }
+            init = spi_init();
+            laatste_poging = xTaskGetTickCount();
+            reset_na_meting = true;
+            ESP_LOGI("temperatuur", "Herstart MAX31865: %s", esp_err_to_name(init));
+        } else if (init != ESP_OK &&
+                   xTaskGetTickCount() - laatste_poging >= pdMS_TO_TICKS(SENSOR_HERPROBEER_MS)) {
+            // Initialisatie mislukt: af en toe opnieuw proberen
+            init = spi_init();
+            laatste_poging = xTaskGetTickCount();
+        }
+
         float temperatuur_c = NAN;
-        const esp_err_t meting = max31865_read_temperature(&sensor, &temperatuur_c);
+        esp_err_t meting = ESP_ERR_INVALID_STATE;
+        if (init == ESP_OK) {
+            meting = max31865_read_temperature(&sensor, &temperatuur_c);
+        }
         brouw_verwarming_temperatuur(temperatuur_c, meting == ESP_OK);
+
+        if (reset_na_meting && meting == ESP_OK) {
+            reset_na_meting = false;
+            // Lukt alleen als het doel 0 is en de ketel onder max_temp_c - 5 °C zit
+            const esp_err_t reset = brouw_verwarming_reset_fout();
+            ESP_LOGI("temperatuur", "Herstart: %.1f °C, vergrendeling wissen: %s",
+                     (double)temperatuur_c, esp_err_to_name(reset));
+        }
         // Geen UART/MQTT in de meettaak: de PID krijgt elke 200 ms een nieuwe meting.
         xTaskDelayUntil(&vorige, pdMS_TO_TICKS(200));
     }
@@ -320,7 +361,11 @@ static void ketel_temp_taak(void *parameters)
 
         // Eén momentopname voor scherm en MQTT. vermogen is altijd 0..100.
         char json[100];
-        if (status.sensor_ok) {
+        if (status.sensor_ok && status.overtemperatuur) {
+            // Vergrendeld: het scherm toont dan zijn foutscherm ("Opnieuw proberen" = ketel/herstart)
+            snprintf(json, sizeof(json), "{\"temp\":%.1f,\"ok\":false,\"vermogen\":0,\"reden\":\"overtemperatuur\"}",
+                     (double)status.temperatuur_c);
+        } else if (status.sensor_ok) {
             snprintf(json, sizeof(json), "{\"temp\":%.1f,\"ok\":true,\"vermogen\":%u}",
                      (double)status.temperatuur_c, (unsigned)status.vermogen);
         } else {
@@ -539,6 +584,23 @@ static void bericht_verwerken(const scherm_uart_bericht_t *bericht)
             ESP_LOGW("pomp", "Pompaansturing mislukt: %s",
                  esp_err_to_name(fout));
         }
+
+        // "zoemer":"uit", "melding" of "alarm" (ontbreekt of onbekend = uit)
+        brouw_zoemer_zet_tekst(cJSON_GetStringValue(
+            cJSON_GetObjectItemCaseSensitive(data, "zoemer")));
+    }
+    //"ketel/herstart": knop "Opnieuw proberen" na een sensorfout
+    else if (strcmp(bericht->onderwerp, "ketel/herstart") == 0)
+    {
+        ESP_LOGI("temperatuur", "Herstart gevraagd: sensor, verwarming en pomp opnieuw opstarten.");
+        brouw_verwarming_stop();
+        (void)brouw_pomp_stuur(false);
+        s_herstart_gevraagd = true;   // temp_task doet de rest
+    }
+    //"net/vraag": meteen net/toestand sturen
+    else if (strcmp(bericht->onderwerp, "net/vraag") == 0)
+    {
+        s_toestand_gevraagd = true;
     }
     //"brouw/status"
     else if (strcmp(bericht->onderwerp, "brouw/status") == 0)
@@ -586,6 +648,14 @@ static void bericht_verwerken(const scherm_uart_bericht_t *bericht)
 
         if (modus != NULL) {
             if (strcmp(modus, "configuratie") == 0) {
+                // Eerst de website laten weten dat we weg zijn: wifi en MQTT gaan zo uit,
+                // en de last will komt pas na de keepalive van de broker.
+                if (brouw_mqtt_is_verbonden()) {
+                    const esp_err_t offline = brouw_mqtt_meld_offline(pdMS_TO_TICKS(1000));
+                    if (offline != ESP_OK) {
+                        ESP_LOGW("net_modus", "Offline melden: %s", esp_err_to_name(offline));
+                    }
+                }
                 fout = brouw_netwerk_vraag_setup();
             } else if (strcmp(modus, "werking") == 0) {
                 fout = brouw_netwerk_vraag_werking();
@@ -745,6 +815,7 @@ void receive_task(void *parameters)
             timeout_reported = true;
             brouw_verwarming_stop();
             (void)brouw_pomp_stuur(false);
+            brouw_zoemer_zet(BROUW_ZOEMER_UIT);
         }
 
         // Brouwverslag dat nog niet op MQTT kon: opnieuw proberen
@@ -785,6 +856,7 @@ void app_main(void)
         .max_temp_c = 110.0f,
     };
     ESP_ERROR_CHECK(brouw_verwarming_init(&verwarming_config));
+    ESP_ERROR_CHECK(brouw_zoemer_init(PIN_ZOEMER, true));
 
     const scherm_uart_config_t scherm_config = {
     .uart_poort = UART_POORT,

@@ -838,6 +838,34 @@ esp_err_t brouw_mqtt_ack(const char *message_id, bool ok, const char *fout)
     return resultaat;
 }
 
+esp_err_t brouw_mqtt_meld_offline(TickType_t wachttijd)
+{
+    if (s_events == NULL || !brouw_mqtt_is_verbonden()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    int id = -1;
+    xSemaphoreTake(s_client_mutex, portMAX_DELAY);
+    if (s_client != NULL && brouw_mqtt_is_verbonden()) {
+        xEventGroupClearBits(s_events, OFFLINE_BEVESTIGD);
+        id = esp_mqtt_client_publish(s_client, s_topic[TOPIC_STATUS], "offline", 0,
+                                     TOPICS[TOPIC_STATUS].qos, TOPICS[TOPIC_STATUS].retained);
+        if (id > 0) {
+            s_offline_id = id;   // MQTT_EVENT_PUBLISHED zet dan OFFLINE_BEVESTIGD
+        }
+    }
+    xSemaphoreGive(s_client_mutex);
+    if (id <= 0) {
+        return ESP_FAIL;
+    }
+    const EventBits_t bits = xEventGroupWaitBits(s_events, OFFLINE_BEVESTIGD, pdFALSE, pdTRUE, wachttijd);
+    s_offline_id = 0;
+    if ((bits & OFFLINE_BEVESTIGD) == 0) {
+        return ESP_ERR_TIMEOUT;
+    }
+    ESP_LOGI(TAG, "Status offline gemeld.");
+    return ESP_OK;
+}
+
 esp_err_t brouw_mqtt_stop(void)
 {
     if (s_events == NULL) {
