@@ -22,6 +22,12 @@
 #include "brouw_verwarming.h"
 #include "brouw_zoemer.h"
 
+//Demo start
+#include "driver/ledc.h"
+
+#define PIN_VERWARMING_DEMO GPIO_NUM_6
+//Demo einde
+
 #define PIN_VERWARMING 4
 #define PIN_POMP 5
 #define PIN_ZOEMER 7   // actieve zoemer: hoog = geluid
@@ -352,6 +358,31 @@ void temp_task(void *parameters)
     }
 }
 
+//Demo start
+static void verwarming_demo_led_init(void)
+{
+    const ledc_timer_config_t timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .timer_num = LEDC_TIMER_0,
+        .duty_resolution = LEDC_TIMER_10_BIT,
+        .freq_hz = 5000,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ESP_ERROR_CHECK(ledc_timer_config(&timer));
+
+    const ledc_channel_config_t kanaal = {
+        .gpio_num = PIN_VERWARMING_DEMO,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .intr_type = LEDC_INTR_DISABLE,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = 0,
+        .hpoint = 0,
+    };
+    ESP_ERROR_CHECK(ledc_channel_config(&kanaal));
+}
+//Demo einde
+
 static void ketel_temp_taak(void *parameters)
 {
     (void)parameters;
@@ -361,6 +392,12 @@ static void ketel_temp_taak(void *parameters)
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
+
+        //Demo start
+        const uint32_t duty = (uint32_t)status.vermogen * 1023U / 100U;
+        ESP_ERROR_CHECK(ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty));
+        ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0));
+        //Demo einde
 
         // Eén momentopname voor scherm en MQTT. vermogen is altijd 0..100.
         char json[100];
@@ -785,19 +822,6 @@ static void bericht_verwerken(const scherm_uart_bericht_t *bericht)
             }
         }
     }
-    
-    else if(strcmp(bericht->onderwerp, "") == 0)
-    {
-        //Hier kan code komen om een ander onderwerp te verwerken
-    }
-    else if(strcmp(bericht->onderwerp, "") == 0)
-    {
-        //Hier kan code komen om een ander onderwerp te verwerken
-    }
-    else if(strcmp(bericht->onderwerp, "") == 0)
-    {
-        //Hier kan code komen om een ander onderwerp te verwerken
-    }
     else
     {
         printf("Onbekend onderwerp: %s\n", bericht->onderwerp);
@@ -874,6 +898,10 @@ void app_main(void)
     };
 
     ESP_ERROR_CHECK(scherm_uart_init(&scherm_config));
+
+    //demo start
+    verwarming_demo_led_init();
+    //demo einde
 
     if (xTaskCreate(temp_task, "Temperature task", 1024*8, NULL, 5, &temp_handle) != pdPASS ||
         xTaskCreate(ketel_temp_taak, "ketel_temp", 1024*8, NULL, 5, NULL) != pdPASS ||
