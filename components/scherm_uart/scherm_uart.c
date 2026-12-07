@@ -24,7 +24,9 @@ static bool onderwerp_ontvangen_bekend(const char *onderwerp)
            strcmp(onderwerp, "brouw/verslag") == 0 ||   // brouwverslag op het einde
            strcmp(onderwerp, "net/start") == 0 ||
            strcmp(onderwerp, "net/stop") == 0 ||
-           strcmp(onderwerp, "net/modus") == 0;
+           strcmp(onderwerp, "net/modus") == 0 ||
+           strcmp(onderwerp, "net/vraag") == 0 ||       // stuur meteen net/toestand
+           strcmp(onderwerp, "ketel/herstart") == 0;    // "Opnieuw proberen" na een sensorfout
 }
 
 //Alleen deze onderwerpen sturen wij NAAR het scherm.

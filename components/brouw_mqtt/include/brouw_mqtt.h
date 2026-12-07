@@ -36,6 +36,11 @@ void brouw_mqtt_recept_vrijgeven(brouw_mqtt_recept_t *recept);
 esp_err_t brouw_mqtt_ontvang_opdracht(brouw_mqtt_opdracht_t *opdracht, TickType_t wachttijd);
 esp_err_t brouw_mqtt_ack(const char *message_id, bool ok, const char *fout);
 esp_err_t brouw_mqtt_stop(void);
+/* Zet meteen retained "offline" op brouwer/<mac>/status (bv. vlak voor de
+ * configuratiemodus, als wifi en MQTT zo meteen uitgaan) en wacht tot de broker
+ * het bevestigt. MQTT blijft ingeschakeld: bij een nieuwe verbinding komt
+ * "online" vanzelf terug. */
+esp_err_t brouw_mqtt_meld_offline(TickType_t wachttijd);
 bool brouw_mqtt_verbindingspoging_mislukt(void);
 
 #ifdef __cplusplus
