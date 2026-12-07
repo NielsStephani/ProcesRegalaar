@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <float.h>
+#include <stdatomic.h>
 
 #include "cJSON.h"
 #include "freertos/FreeRTOS.h"
@@ -76,7 +77,7 @@ static float s_kd = 0.0f;
 
 /* ketel/herstart ("Opnieuw proberen" na een sensorfout): temp_task start de
  * MAX31865 opnieuw op en wist daarna de vergrendeling van de verwarming. */
-static volatile bool s_herstart_gevraagd = false;
+static atomic_bool s_herstart_gevraagd = false;
 #define SENSOR_HERPROBEER_MS 5000   // mislukte initialisatie: zo vaak opnieuw proberen
 
 /* net/vraag: het scherm wil meteen net/toestand (bv. net opgestart) */
@@ -313,9 +314,11 @@ void temp_task(void *parameters)
 
     TickType_t vorige = xTaskGetTickCount();
     for (;;) {
-        if (s_herstart_gevraagd) {
-            // "Opnieuw proberen" op het scherm: sensor helemaal opnieuw opstarten
-            s_herstart_gevraagd = false;
+        if (atomic_exchange(&s_herstart_gevraagd, false)) 
+        {
+            // De temperatuur van vóór de herinitialisatie is niet meer geldig.
+            brouw_verwarming_temperatuur(NAN, false);
+                   
             if (init == ESP_OK) {
                 (void)max31865_deinit(&sensor);
             }
@@ -568,7 +571,7 @@ static void bericht_verwerken(const scherm_uart_bericht_t *bericht)
         return;
     }
 
-    //"brouw/stuur"alt
+    //"brouw/stuur"
     if (strcmp(bericht->onderwerp, "brouw/stuur") == 0)
     {
         verwarming_stuur_verwerken(data);
@@ -589,10 +592,19 @@ static void bericht_verwerken(const scherm_uart_bericht_t *bericht)
     //"ketel/herstart": knop "Opnieuw proberen" na een sensorfout
     else if (strcmp(bericht->onderwerp, "ketel/herstart") == 0)
     {
-        ESP_LOGI("temperatuur", "Herstart gevraagd: sensor, verwarming en pomp opnieuw opstarten.");
+        ESP_LOGI("temperatuur", "Herstel aangevraagd.");
+
+        // Verwarming uit en PID-historiek wissen.
         brouw_verwarming_stop();
+
+        // Pomp uit.
         (void)brouw_pomp_stuur(false);
-        s_herstart_gevraagd = true;   // temp_task doet de rest
+
+        // Meteen aangeven dat een nieuwe meting nodig is.
+        brouw_verwarming_temperatuur(NAN, false);
+
+        // De meettaak voert de sensorherinitialisatie uit.
+        atomic_store(&s_herstart_gevraagd, true);
     }
     //"net/vraag": meteen net/toestand sturen
     else if (strcmp(bericht->onderwerp, "net/vraag") == 0)
