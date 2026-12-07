@@ -529,10 +529,7 @@ static void bericht_verwerken(const scherm_uart_bericht_t *bericht)
         verwarming_stuur_verwerken(data);
 
         // Ontbrekend of niet-boolean veld: pomp uit.
-        const bool pomp_aan = cJSON_IsTrue(
-            cJSON_GetObjectItemCaseSensitive(data, "pomp")
-        );
-
+        const bool pomp_aan = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(data, "pomp"));
         const esp_err_t fout = brouw_pomp_stuur(pomp_aan);
 
         if (fout != ESP_OK) {
