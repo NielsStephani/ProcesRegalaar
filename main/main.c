@@ -462,8 +462,7 @@ static void recept_taak(void *arg)
             brouw_mqtt_recept_vrijgeven(&recept);
             continue;
         }
-        strlcpy(s_vorig_recept_id, recept.message_id, sizeof(s_vorig_recept_id));
-
+        
         if (!s_wacht_op_recept) {
             ESP_LOGW("recept", "Recept %s geweigerd: het scherm wacht niet.", recept.message_id);
             brouw_mqtt_ack(recept.message_id, false,
@@ -484,6 +483,7 @@ static void recept_taak(void *arg)
         } else {
             ESP_LOGI("recept", "Recept %s naar het scherm.", recept.message_id);
             strlcpy(s_recept_id, recept.message_id, sizeof(s_recept_id));
+            strlcpy(s_vorig_recept_id, recept.message_id, sizeof(s_vorig_recept_id));
             scherm_uart_verstuur("recept", voor_scherm);   // ack volgt na recept_ok / recept_fout
             free(voor_scherm);
         }
