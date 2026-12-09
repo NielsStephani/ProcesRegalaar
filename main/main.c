@@ -21,6 +21,7 @@
 #include "freertos/portmacro.h"
 #include "brouw_verwarming.h"
 #include "brouw_zoemer.h"
+#include "freertos/queue.h"
 
 //Demo start
 #include "driver/ledc.h"
@@ -66,6 +67,7 @@ static char s_start_id[64] = "";                  // message_id van de opdracht 
 static char s_start_naam[16] = "";                // welke opdracht dat is: "start", "next", ...
 static TickType_t s_start_tijd = 0;
 static portMUX_TYPE s_start_slot = portMUX_INITIALIZER_UNLOCKED;
+static QueueHandle_t s_net_modus_wachtrij;
 
 /* ---- Brouwverslag ----
  * Op het einde van de sessie stuurt het scherm brouw/verslag (met nr, net als een
@@ -97,7 +99,7 @@ static void verslag_publiceren(void)
     }
     if (brouw_mqtt_publiceer("brouw/verslag", s_verslag) == ESP_OK)
     {
-        ESP_LOGI("verslag", "Brouwverslag op MQTT gezet.");
+        ESP_LOGI("verslag", "Brouwverslag in MQTT-wachtrij gezet.");
         s_verslag[0] = '\0';
     }
 }
@@ -686,31 +688,18 @@ static void bericht_verwerken(const scherm_uart_bericht_t *bericht)
     //"net/modus"
     else if (strcmp(bericht->onderwerp, "net/modus") == 0)
     {
-        const char *modus = cJSON_GetStringValue(
-            cJSON_GetObjectItemCaseSensitive(data, "modus")
-        );
+        const char *modus = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(data, "modus"));
 
-        esp_err_t fout = ESP_ERR_INVALID_ARG;
-
-        if (modus != NULL) {
-            if (strcmp(modus, "configuratie") == 0) {
-                // Eerst de website laten weten dat we weg zijn: wifi en MQTT gaan zo uit,
-                // en de last will komt pas na de keepalive van de broker.
-                if (brouw_mqtt_is_verbonden()) {
-                    const esp_err_t offline = brouw_mqtt_meld_offline(pdMS_TO_TICKS(1000));
-                    if (offline != ESP_OK) {
-                        ESP_LOGW("net_modus", "Offline melden: %s", esp_err_to_name(offline));
-                    }
-                }
-                fout = brouw_netwerk_vraag_setup();
-            } else if (strcmp(modus, "werking") == 0) {
-                fout = brouw_netwerk_vraag_werking();
-            }
+        if (modus == NULL || (strcmp(modus, "configuratie") != 0 && strcmp(modus, "werking") != 0))
+        {
+            ESP_LOGW("net_modus", "Ongeldige netwerkmodus");
         }
+        else
+        {
+            const bool configuratie = strcmp(modus, "configuratie") == 0;
 
-        if (fout != ESP_OK) {
-            ESP_LOGW("net_modus", "Modusaanvraag mislukt: %s",
-                 esp_err_to_name(fout));
+            // Alleen de aanvraag doorgeven, zonder op MQTT te wachten.
+            xQueueOverwrite(s_net_modus_wachtrij, &configuratie);
         }
     }
     else if (strcmp(bericht->onderwerp, "brouw/meld") == 0)
@@ -876,6 +865,51 @@ void receive_task(void *parameters)
     }
 }
 
+static void net_modus_taak(void *parameters)
+{
+    (void)parameters;
+
+    bool configuratie;
+
+    while (1)
+    {
+        if (xQueueReceive(s_net_modus_wachtrij,
+                          &configuratie, portMAX_DELAY) != pdTRUE)
+        {
+            continue;
+        }
+
+        esp_err_t fout;
+
+        if (configuratie)
+        {
+            if (brouw_mqtt_is_verbonden())
+            {
+                esp_err_t offline = brouw_mqtt_meld_offline(
+                    pdMS_TO_TICKS(1000));
+
+                if (offline != ESP_OK)
+                {
+                    ESP_LOGW("net_modus", "Offline melden: %s",
+                             esp_err_to_name(offline));
+                }
+            }
+
+            fout = brouw_netwerk_vraag_setup();
+        }
+        else
+        {
+            fout = brouw_netwerk_vraag_werking();
+        }
+
+        if (fout != ESP_OK)
+        {
+            ESP_LOGW("net_modus", "Modusaanvraag mislukt: %s",
+                     esp_err_to_name(fout));
+        }
+    }
+}
+
 void app_main(void)
 {
     const brouw_verwarming_config_t verwarming_config = {
@@ -899,6 +933,15 @@ void app_main(void)
 
     ESP_ERROR_CHECK(scherm_uart_init(&scherm_config));
 
+    s_net_modus_wachtrij = xQueueCreate(1, sizeof(bool));
+
+    if (s_net_modus_wachtrij == NULL)
+    {
+        brouw_verwarming_stop();
+        ESP_LOGE("main", "Kan wachtrij voor netwerkmodus niet maken");
+        return;
+    }
+
     //demo start
     verwarming_demo_led_init();
     //demo einde
@@ -918,6 +961,13 @@ void app_main(void)
     }
 
     ESP_ERROR_CHECK(brouw_mqtt_init("Brouwketel 1", true));
+
+    if (xTaskCreate(net_modus_taak, "net_modus", 1024 * 6, NULL, 3, NULL) != pdPASS)
+    {
+        brouw_verwarming_stop(); 
+        ESP_LOGE("main", "Kan netwerkmodustaak niet starten");
+        return;
+    }
 
     if (xTaskCreate(recept_taak, "recept", 1024 * 8, NULL, 5, NULL) != pdPASS)
     {

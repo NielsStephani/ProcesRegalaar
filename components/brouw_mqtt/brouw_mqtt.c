@@ -28,6 +28,7 @@
 #define RECEPT_TOPIC_SERVER "brouwer/server/cmd/recept"
 #define START_TOPIC_SERVER "brouwer/server/cmd/start"
 #define OPDRACHT_WACHTRIJ_LENGTE 4
+#define PUBLICATIE_WACHTRIJ_LENGTE 16
 
 enum {
     MQTT_SESSIE = BIT0,
@@ -59,6 +60,11 @@ typedef enum {
     TOPIC_BROUW_VERSLAG,
     TOPIC_AANTAL,
 } topic_t;
+
+typedef struct {
+    topic_t topic;
+    char *payload;
+} publicatie_t;
 
 static const struct {
     const char *pad;
@@ -109,6 +115,9 @@ static recept_buffer_t s_rx;
 static int s_sub_id;
 static int s_info_id;
 static int s_offline_id;
+
+static QueueHandle_t s_publicaties;
+static publicatie_t s_wachtende_publicatie;
 
 bool brouw_mqtt_verbindingspoging_mislukt(void)
 {
@@ -562,6 +571,69 @@ static void sluit_client(bool gepland)
     s_offline_id = 0;
 }
 
+static void publicaties_wissen(void)
+{
+    free(s_wachtende_publicatie.payload);
+    s_wachtende_publicatie.payload = NULL;
+
+    publicatie_t bericht;
+
+    while (xQueueReceive(s_publicaties, &bericht, 0) == pdTRUE)
+    {
+        free(bericht.payload);
+    }
+}
+
+static void publicaties_versturen(void)
+{
+    // Meerdere berichten per ronde verwerken.
+    for (int i = 0; i < PUBLICATIE_WACHTRIJ_LENGTE; i++)
+    {
+        if (!brouw_mqtt_is_verbonden())
+        {
+            return;
+        }
+
+        if (s_wachtende_publicatie.payload == NULL)
+        {
+            if (xQueueReceive(s_publicaties,
+                              &s_wachtende_publicatie, 0) != pdTRUE)
+            {
+                return;
+            }
+        }
+
+        const topic_t topic = s_wachtende_publicatie.topic;
+        int id = -1;
+
+        xSemaphoreTake(s_client_mutex, portMAX_DELAY);
+
+        if (s_client != NULL && brouw_mqtt_is_verbonden())
+        {
+            // Dit mag wachten: we zitten alleen in de MQTT-taak.
+            id = esp_mqtt_client_publish(
+                s_client,
+                s_topic[topic],
+                s_wachtende_publicatie.payload,
+                0,
+                TOPICS[topic].qos,
+                TOPICS[topic].retained
+            );
+        }
+
+        xSemaphoreGive(s_client_mutex);
+
+        if (id < 0)
+        {
+            // Bericht bewaren en bij een volgende ronde opnieuw proberen.
+            return;
+        }
+
+        free(s_wachtende_publicatie.payload);
+        s_wachtende_publicatie.payload = NULL;
+    }
+}
+
 static void mqtt_taak(void *arg)
 {
     (void)arg;
@@ -570,6 +642,7 @@ static void mqtt_taak(void *arg)
         const EventBits_t bits = xEventGroupGetBits(s_events);
         if ((bits & STOP_GEVRAAGD) != 0) {
             sluit_client(true);
+            publicaties_wissen();
             recept_buffer_t bericht;
             while (xQueueReceive(s_recepten, &bericht, 0) == pdTRUE) {
                 free(bericht.json);
@@ -608,6 +681,7 @@ static void mqtt_taak(void *arg)
             }
             vorige_fout = fout;
         }
+        publicaties_versturen();
         xEventGroupWaitBits(s_events, STOP_GEVRAAGD | MQTT_HERSTART, pdFALSE, pdFALSE,
                             pdMS_TO_TICKS(wacht_ms));
     }
@@ -637,17 +711,30 @@ esp_err_t brouw_mqtt_init(const char *ketelnaam, bool automatisch_starten)
 
     s_info_json = maak_info_json(ketelnaam);
     s_events = xEventGroupCreate();
+
     s_recepten = xQueueCreate(RECEPT_WACHTRIJ_LENGTE, sizeof(recept_buffer_t));
     s_opdrachten = xQueueCreate(OPDRACHT_WACHTRIJ_LENGTE, sizeof(brouw_mqtt_opdracht_t));
+    s_publicaties = xQueueCreate(PUBLICATIE_WACHTRIJ_LENGTE, sizeof(publicatie_t));
+
     s_client_mutex = xSemaphoreCreateMutex();
     s_start_stop_mutex = xSemaphoreCreateMutex();
-    if (s_info_json != NULL && s_events != NULL && s_recepten != NULL && s_opdrachten != NULL &&
-        s_client_mutex != NULL && s_start_stop_mutex != NULL) {
-        if (automatisch_starten) {
+
+    if (s_info_json != NULL &&
+        s_events != NULL &&
+        s_recepten != NULL &&
+        s_opdrachten != NULL &&
+        s_publicaties != NULL &&
+        s_client_mutex != NULL &&
+        s_start_stop_mutex != NULL)
+    {
+        if (automatisch_starten)
+        {
             xEventGroupSetBits(s_events, MQTT_INGESCHAKELD);
         }
-        if (xTaskCreate(mqtt_taak, "brouw_mqtt", 4096, NULL, tskIDLE_PRIORITY + 2, NULL) == pdPASS) {
-            return ESP_OK;
+    
+        if (xTaskCreate(mqtt_taak, "brouw_mqtt", 8192, NULL, tskIDLE_PRIORITY + 2, NULL) == pdPASS)
+        {
+            return ESP_OK;    
         }
     }
 
@@ -658,14 +745,21 @@ esp_err_t brouw_mqtt_init(const char *ketelnaam, bool automatisch_starten)
     if (s_recepten != NULL) {
         vQueueDelete(s_recepten);
     }
-    if (s_opdrachten != NULL) {
+    if (s_opdrachten != NULL) 
+    {
         vQueueDelete(s_opdrachten);
     }
-    if (s_client_mutex != NULL) {
+    if (s_client_mutex != NULL) 
+    {
         vSemaphoreDelete(s_client_mutex);
     }
-    if (s_start_stop_mutex != NULL) {
+    if (s_start_stop_mutex != NULL) 
+    {
         vSemaphoreDelete(s_start_stop_mutex);
+    }
+    if (s_publicaties != NULL)
+    {
+        vQueueDelete(s_publicaties);
     }
     s_info_json = NULL;
     s_events = NULL;
@@ -673,6 +767,7 @@ esp_err_t brouw_mqtt_init(const char *ketelnaam, bool automatisch_starten)
     s_opdrachten = NULL;
     s_client_mutex = NULL;
     s_start_stop_mutex = NULL;
+    s_publicaties = NULL;
     return ESP_ERR_NO_MEM;
 }
 
@@ -702,40 +797,55 @@ bool brouw_mqtt_server_online(void)
 
 esp_err_t brouw_mqtt_publiceer(const char *topic, const char *payload)
 {
-    if (topic == NULL || payload == NULL || payload[0] == '\0') {
+    if (topic == NULL || payload == NULL || payload[0] == '\0')
+    {
         return ESP_ERR_INVALID_ARG;
     }
-    if (strnlen(payload, PUBLICATIE_MAX_BYTES + 1) > PUBLICATIE_MAX_BYTES) {
+
+    const size_t lengte = strnlen(payload, PUBLICATIE_MAX_BYTES + 1);
+
+    if (lengte > PUBLICATIE_MAX_BYTES)
+    {
         return ESP_ERR_INVALID_SIZE;
     }
 
     topic_t index = TOPIC_TEMPERATUUR;
-    while (index < TOPIC_AANTAL && strcmp(topic, TOPICS[index].pad) != 0) {
-        ++index;
+
+    while (index < TOPIC_AANTAL &&
+           strcmp(topic, TOPICS[index].pad) != 0)
+    {
+        index++;
     }
-    if (index == TOPIC_AANTAL) {
+
+    if (index == TOPIC_AANTAL)
+    {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!brouw_mqtt_is_verbonden()) {
+
+    if (s_publicaties == NULL || !brouw_mqtt_is_verbonden())
+    {
         return ESP_ERR_INVALID_STATE;
     }
 
-    xSemaphoreTake(s_client_mutex, portMAX_DELAY);
-    esp_err_t fout = ESP_ERR_INVALID_STATE;
-    if (s_client != NULL && brouw_mqtt_is_verbonden()) {
-        /* Meteen versturen. Met enqueue gaat er maar ongeveer een bericht per
-         * seconde de deur uit (de MQTT-taak verstuurt er een per ronde en wacht
-         * tot 1 s per ronde). Met status, temperatuur en verwarming elke seconde
-         * liep de wachtrij dan steeds verder achter. */
-        const int bericht_id = esp_mqtt_client_publish(s_client, s_topic[index], payload, 0,
-                                                       TOPICS[index].qos, TOPICS[index].retained);
-        fout = bericht_id >= 0 ? ESP_OK : ESP_FAIL;
-        if (bericht_id == -2) {
-            fout = ESP_ERR_NO_MEM;
-        }
+    publicatie_t bericht;
+    bericht.topic = index;
+    bericht.payload = malloc(lengte + 1);
+
+    if (bericht.payload == NULL)
+    {
+        return ESP_ERR_NO_MEM;
     }
-    xSemaphoreGive(s_client_mutex);
-    return fout;
+
+    memcpy(bericht.payload, payload, lengte + 1);
+
+    // Wachttijd 0: nooit wachten als de wachtrij vol is.
+    if (xQueueSend(s_publicaties, &bericht, 0) != pdTRUE)
+    {
+        free(bericht.payload);
+        return ESP_ERR_NO_MEM;
+    }
+
+    return ESP_OK;
 }
 
 esp_err_t brouw_mqtt_ontvang_recept(brouw_mqtt_recept_t *recept, TickType_t wachttijd)
