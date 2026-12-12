@@ -247,6 +247,12 @@ const char *recept_omzetten(const cJSON *data, char **uit)
         if (hp[i].extra) cJSON_AddTrueToObject(x, "extra");
         cJSON_AddItemToArray(hj, x);
     }
+        // Spoelwater (water.sparge_water_l, al geschaald door de website). Ontbreekt het, dan niets.
+    const cJSON *water = cJSON_GetObjectItemCaseSensitive(data, "water");
+    const cJSON *spoel = cJSON_GetObjectItemCaseSensitive(water, "sparge_water_l");
+    if (cJSON_IsNumber(spoel) && spoel->valuedouble > 0 && spoel->valuedouble < 1000) {
+        cJSON_AddNumberToObject(o, "spoelwater", round(spoel->valuedouble * 10.0) / 10.0);
+    }
     if (n_mout > 0) {
         cJSON *mj = cJSON_AddArrayToObject(o, "mout");
         for (i = 0; i < n_mout; i++) cJSON_AddItemToArray(mj, cJSON_CreateString(mout[i]));
