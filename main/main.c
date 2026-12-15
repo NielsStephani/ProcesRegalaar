@@ -91,7 +91,7 @@ static atomic_bool s_herstart_gevraagd = false;
 /* net/vraag: het scherm wil meteen net/toestand (bv. net opgestart) */
 static volatile bool s_toestand_gevraagd = false;
 
-static void verslag_publiceren(void)
+static void verslag_publiceren(void) 
 {
     if (s_verslag[0] == '\0' || !brouw_mqtt_is_verbonden())
     {
