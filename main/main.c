@@ -39,9 +39,9 @@
 #define PIN_NUM_CLK  12
 #define PIN_NUM_CS  10
 
-#define UART_POORT UART_NUM_1
-#define PIN_NUM_TX 17
-#define PIN_NUM_RX 18
+#define UART_POORT UART_NUM_0   //Eerst 1
+#define PIN_NUM_TX 43   //Eerst 17
+#define PIN_NUM_RX 44   //Eerst 18
 
 TaskHandle_t temp_handle;
 max31865_t sensor;

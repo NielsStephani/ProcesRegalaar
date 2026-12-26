@@ -32,6 +32,6 @@
     "--query-driver=**",
     "--compile-commands-dir=c:\\Users\\Niels\\Desktop\\ELO-ICT\\Interdisciplinair_Project\\ESP-IDF\\ProcesRegelaar_v0.1.0\\build"
   ],
-  "idf.port": "COM9",
+  "idf.port": "COM4",
   "idf.flashType": "UART"
 }
