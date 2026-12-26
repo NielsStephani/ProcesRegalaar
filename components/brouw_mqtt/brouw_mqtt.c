@@ -785,9 +785,7 @@ esp_err_t brouw_mqtt_start(void)
 
 bool brouw_mqtt_is_verbonden(void)
 {
-    return s_events != NULL &&
-           (xEventGroupGetBits(s_events) & (MQTT_GEREED | STOP_GEVRAAGD)) == MQTT_GEREED &&
-           brouw_netwerk_status() == BROUW_NETWERK_IP_GEREED;
+    return s_events != NULL && (xEventGroupGetBits(s_events) & (MQTT_GEREED | STOP_GEVRAAGD)) == MQTT_GEREED && brouw_netwerk_status() == BROUW_NETWERK_IP_GEREED;
 }
 
 bool brouw_mqtt_server_online(void)
@@ -811,8 +809,7 @@ esp_err_t brouw_mqtt_publiceer(const char *topic, const char *payload)
 
     topic_t index = TOPIC_TEMPERATUUR;
 
-    while (index < TOPIC_AANTAL &&
-           strcmp(topic, TOPICS[index].pad) != 0)
+    while (index < TOPIC_AANTAL &&  strcmp(topic, TOPICS[index].pad) != 0)
     {
         index++;
     }
